@@ -1,0 +1,12 @@
+# IMPORTANT:
+# Install D4RL separately to avoid breaking Gym/MuJoCo:
+# pip install d4rl==1.1 --no-deps
+cython==0.29.36
+numpy==1.23.1
+mujoco-py==2.1.2.14
+gym==0.23.0
+torch==1.11.0+cu113 --extra-index-url https://download.pytorch.org/whl/cu113
+wandb==0.12.21 
+tqdm 
+pyrallis
+h5py==3.8.0
