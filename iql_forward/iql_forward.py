@@ -21,6 +21,8 @@ import wandb
 from torch.distributions import Normal
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
+from BACKFORTH.iql_forward.train_ensemble_forward import MLP as EnsembleMLP
+
 TensorBatch = List[torch.Tensor]
 
 
@@ -188,11 +190,52 @@ class ReplayBuffer:
         next_states = self._next_states[indices]
         dones = self._dones[indices]
         return [states, actions, rewards, next_states, dones]
+    
+    def sample_consecutive(self, batch_size: int) -> TensorBatch:
+        # We sample indices from 0 to size-2 to ensure i+1 always exists
+        # We also filter out indices where terminals[i] == 1
+        valid_indices = torch.where(self._dones[:self._size-1, 0] == 0)[0]
+        
+        # Randomly pick from the valid indices
+        indices = valid_indices[torch.randint(0, len(valid_indices), (batch_size,))]
+        
+        def get_batch(idx):
+            return [
+                self._states[idx],
+                self._actions[idx],
+                self._rewards[idx],
+                self._next_states[idx],
+                self._dones[idx]
+            ]
 
-    def add_transition(self):
-        # Use this method to add new data into the replay buffer during fine-tuning.
-        # I left it unimplemented since now we do not do fine-tuning.
-        raise NotImplementedError
+        batch_t = get_batch(indices)      # Data for (s_t, a_t, r_t, s_t+1)
+        batch_t1 = get_batch(indices + 1)  # Data for (s_t+1, a_t+1, r_t+1, s_t+2)
+        
+        return batch_t, batch_t1
+
+    def add_transition(
+        self,
+        state: np.ndarray,
+        action: np.ndarray,
+        reward: float,
+        next_state: np.ndarray,
+        done: bool,
+    ):
+        """
+        Add a single transition to the replay buffer.
+        Intended for synthetic rollout insertion or online fine-tuning.
+        """
+
+        # Convert to tensors
+        self._states[self._pointer] = torch.tensor(state, dtype=torch.float32, device=self._device)
+        self._actions[self._pointer] = torch.tensor(action, dtype=torch.float32, device=self._device)
+        self._rewards[self._pointer] = torch.tensor([reward], dtype=torch.float32, device=self._device)
+        self._next_states[self._pointer] = torch.tensor(next_state, dtype=torch.float32, device=self._device)
+        self._dones[self._pointer] = torch.tensor([done], dtype=torch.float32, device=self._device)
+
+        # Advance pointer
+        self._pointer = (self._pointer + 1) % self._buffer_size
+        self._size = min(self._size + 1, self._buffer_size)
 
 
 def set_seed(
@@ -279,90 +322,102 @@ def load_ensemble_models(
     next_state_models = []
     inverse_dynamic_models = []
     reward_models = []
-    
-    # Load previous-state models: (s, a) -> s'
+
+    # Load next-state models: (s, a) -> s'
     next_state_dir = os.path.join(ensemble_path, env_name, "next_state")
     for i in range(num_models):
-        model = MLP([state_dim + action_dim, 256, 256, state_dim])
-        model_path = os.path.join(prev_state_dir, f"model_{i}.pth")
+        model = EnsembleMLP(state_dim + action_dim, state_dim, 512, 3)
+        model_path = os.path.join(next_state_dir, f"model_{i}.pth")
         model.load_state_dict(torch.load(model_path, map_location=device))
         model.to(device)
         model.eval()
-        prev_state_models.append(model)
-    
+        next_state_models.append(model)
+
     # Load reward models: (s, s') -> r
     reward_dir = os.path.join(ensemble_path, env_name, "reward")
     for i in range(num_models):
-        model = MLP([state_dim * 2, 256, 256, 1], squeeze_output=True)
+        model = EnsembleMLP(state_dim * 2, 1, 512, 3)
         model_path = os.path.join(reward_dir, f"model_{i}.pth")
         model.load_state_dict(torch.load(model_path, map_location=device))
         model.to(device)
         model.eval()
         reward_models.append(model)
-    
-    print(f"Loaded {num_models} previous-state and reward models from {ensemble_path}")
-    return prev_state_models, reward_models
+
+    #Load inverse-dynamic models: (s, s') -> a
+    inverse_dynamic_dir = os.path.join(ensemble_path, env_name, "inverse_dynamic")
+    for i in range(num_models):
+        model = EnsembleMLP(state_dim * 2, action_dim, 512, 3)
+        model_path = os.path.join(inverse_dynamic_dir, f"model_{i}.pth")
+        model.load_state_dict(torch.load(model_path, map_location=device))
+        model.to(device)
+        model.eval()
+        inverse_dynamic_models.append(model)
+
+    print(f"Loaded {num_models} next-state and reward models from {ensemble_path}")
+    return next_state_models, reward_models, inverse_dynamic_models
 
 
-def generate_backward_rollouts(
-    batch: TensorBatch,
-    prev_state_models: List[nn.Module],
+def generate_forward_rollouts(
+    batch_t: TensorBatch,
+    batch_t1: TensorBatch,
+    next_state_models: List[nn.Module],
     reward_models: List[nn.Module],
+    inverse_dynamic_models: List[nn.Module],
     epsilon_low: float,
     epsilon_high: float,
     device: str = "cpu",
 ) -> TensorBatch:
-    """Generate backward rollouts using ensemble models.
+    """Generate forward rollouts using ensemble models.
     
     Args:
-        batch: Original batch [states, actions, rewards, next_states, dones]
-        prev_state_models: List of S_i models for (s', a) -> s
+        batch_t: Original batch [states, actions, rewards, next_states, dones]
+        batch_t1: Next batch [states, actions, rewards, next_states, dones]
+        next_state_models: List of S_i models for (s, a) -> s'
         reward_models: List of R_i models for (s, s') -> r
+        inverse_dynamic_models: List of I_i models for (s, s') -> a
         epsilon_low: Minimum action perturbation magnitude
         epsilon_high: Maximum action perturbation magnitude
         device: Device to use
     
     Returns:
-        Synthetic batch [s_epsilon, a_epsilon, s', r_epsilon, dones]
-    """
-    states, actions, rewards, next_states, dones = batch
-    batch_size = states.shape[0]
-    
+        Synthetic batch [s_epsilon, a_epsilon, r_epsilon, s_t2, dones]
+    """   
+    s_t, a_t, _, s_t1, _ = batch_t
+    _, _, _, s_t2, d_t1 = batch_t1
+
+    batch_size = s_t.shape[0]
+
     # Step 1: Apply multiplicative action perturbation
-    # For each transition i, sample epsilon_i ~ Uniform(epsilon_low, epsilon_high)
-    # a_eps = a + epsilon_i * a
-    eps = torch.empty((batch_size, 1), device=actions.device, dtype=actions.dtype).uniform_(
+    eps = torch.empty((batch_size, 1), device=a_t.device, dtype=a_t.dtype).uniform_(
         float(epsilon_low), float(epsilon_high)
     )
-    a_epsilon = actions + eps * actions
-    
-    # Step 2: Predict perturbed preceding state using random ensemble member
-    # s_epsilon = S_i(s', a_epsilon)
+    a_t_epsilon = a_t + eps * a_t
+
+    # Step 2: Predict perturbed next state using random ensemble member
     with torch.no_grad():
-        prev_state_inputs = torch.cat([next_states, a_epsilon], dim=1)
-        
-        # Randomly select ensemble member for each sample
-        model_indices = np.random.randint(0, len(prev_state_models), size=batch_size)
-        s_epsilon = torch.zeros_like(states)
-        
-        for i, model in enumerate(prev_state_models):
-            mask = model_indices == i
-            if mask.any():
-                s_epsilon[mask] = model(prev_state_inputs[mask])
-        
-        # Step 3: Estimate perturbed reward using random ensemble member
-        # r_epsilon = R_i(s_epsilon, s')
-        reward_inputs = torch.cat([s_epsilon, next_states], dim=1)
-        r_epsilon = torch.zeros((batch_size, 1), device=device)
-        
-        model_indices = np.random.randint(0, len(reward_models), size=batch_size)
-        for i, model in enumerate(reward_models):
-            mask = model_indices == i
-            if mask.any():
-                r_epsilon[mask] = model(reward_inputs[mask]).unsqueeze(-1)
-    
-    # Return synthetic transition: (s_epsilon, a_epsilon, s', r_epsilon, dones)
-    return [s_epsilon, a_epsilon, r_epsilon, next_states, dones]
+        fwd_inputs = torch.cat([s_t, a_t_epsilon], dim=1)
+        # Mean of all ensemble members
+        all_next_states = []
+        for model in next_state_models:
+            all_next_states.append(model(fwd_inputs))
+        # Stack predictions and take the mean across the ensemble dimension
+        s_t1_epsilon = torch.stack(all_next_states, dim=0).mean(dim=0)
+
+        # Step 3: Estimate Inverse Action using random ensemble member
+        inv_inputs = torch.cat([s_t1_epsilon, s_t2], dim=1)
+        all_inverse_actions = []
+        for model in inverse_dynamic_models:
+            all_inverse_actions.append(model(inv_inputs))
+        a_t1_pred = torch.stack(all_inverse_actions, dim=0).mean(dim=0)
+
+        # Step 4: Estimate perturbed reward using random ensemble member
+        rew_inputs = torch.cat([s_t1_epsilon, s_t2], dim=1)
+        all_rewards = []
+        for model in reward_models:
+            all_rewards.append(model(rew_inputs))
+        r_t_epsilon = torch.stack(all_rewards, dim=0).mean(dim=0)
+        # Return synthetic transition: (s_t1_epsilon, a_t1_pred, r_t_epsilon, s_t2, d_t1)
+        return [s_t1_epsilon, a_t1_pred, r_t_epsilon, s_t2, d_t1]
 
 
 class Squeeze(nn.Module):
@@ -737,62 +792,63 @@ def train(config: TrainConfig):
     wandb_init(asdict(config))
 
     # Load ensemble models if using backward rollouts
-    prev_state_models, reward_models = None, None
+    next_state_models, reward_models, inverse_dynamic_models = None, None, None
     rollout_buffer = None
-    if config.use_backward_rollouts:
+    if config.use_forward_rollouts:
         if config.ensemble_path is None:
-            raise ValueError("ensemble_path must be provided when use_backward_rollouts=True")
-        prev_state_models, reward_models = load_ensemble_models(
+            raise ValueError("ensemble_path must be provided when use_forward_rollouts=True")
+        next_state_models, reward_models, inverse_dynamic_models = load_ensemble_models(
             config.ensemble_path,
             config.env,
             state_dim,
             action_dim,
             config.device,
         )
-        # Create backward rollout buffer
+        # Create forward rollout buffer
         rollout_buffer = ReplayBuffer(
             state_dim,
             action_dim,
             config.rollout_buffer_size,
             config.device,
         )
-        print(f"Backward rollouts enabled: Phase 1 (0-{config.rollout_start_iter}), "
+        print(f"Forward rollouts enabled: Phase 1 (0-{config.rollout_start_iter}), "
               f"Phase 2 ({config.rollout_start_iter}-{config.rollout_end_iter}), "
               f"Phase 3 ({config.rollout_end_iter}-{config.max_timesteps})")
 
     evaluations = []
     for t in range(int(config.max_timesteps)):
         # Sample batch from offline dataset
-        batch = replay_buffer.sample(config.batch_size)
-        batch = [b.to(config.device) for b in batch]
-        
-        # Phase 2: Generate backward rollouts (n1 to n2)
-        if (config.use_backward_rollouts and 
+        batch_t, batch_t1 = replay_buffer.sample_consecutive(config.batch_size)
+        batch = [b.to(config.device) for b in batch_t]
+        batch_next = [b.to(config.device) for b in batch_t1]
+        # Phase 2: Generate forward rollouts (n1 to n2)
+        if (config.use_forward_rollouts and 
             config.rollout_start_iter <= t < config.rollout_end_iter):
-            # Generate backward rollouts from current batch
-            synthetic_batch = generate_backward_rollouts(
+            # Generate forward rollouts from current batch
+            synthetic_batch = generate_forward_rollouts(
                 batch,
-                prev_state_models,
+                batch_next,
+                next_state_models,
                 reward_models,
+                inverse_dynamic_models,
                 config.epsilon_low,
                 config.epsilon_high,
                 config.device,
             )
-            # Add to rollout buffer
-            for i in range(len(synthetic_batch[0])):
-                rollout_buffer._states[rollout_buffer._pointer] = synthetic_batch[0][i]
-                rollout_buffer._actions[rollout_buffer._pointer] = synthetic_batch[1][i]
-                rollout_buffer._rewards[rollout_buffer._pointer] = synthetic_batch[2][i]
-                rollout_buffer._next_states[rollout_buffer._pointer] = synthetic_batch[3][i]
-                rollout_buffer._dones[rollout_buffer._pointer] = synthetic_batch[4][i]
-                rollout_buffer._pointer = (rollout_buffer._pointer + 1) % rollout_buffer._buffer_size
-                rollout_buffer._size = min(rollout_buffer._size + 1, rollout_buffer._buffer_size)
+            for b in synthetic_batch:
+                rollout_buffer.add_transition(
+                    b[0].cpu().numpy(),
+                    b[1].cpu().numpy(),
+                    b[2].cpu().item(),
+                    b[3].cpu().numpy(),
+                    b[4].cpu().item(),
+                )
         
         # Standard IQL update with offline batch
         log_dict = trainer.train(batch)
         
         # Phase 2: Additional update with rollout batch (n1 to n2)
-        if (config.use_backward_rollouts and 
+        if (config.use_forward_rollouts and 
             config.rollout_start_iter <= t < config.rollout_end_iter and
             rollout_buffer._size >= config.rollout_batch_size):
             rollout_batch = rollout_buffer.sample(config.rollout_batch_size)
@@ -803,7 +859,7 @@ def train(config: TrainConfig):
             log_dict.update(rollout_log_dict)
         
         # Log phase information
-        if config.use_backward_rollouts:
+        if config.use_forward_rollouts:
             if t < config.rollout_start_iter:
                 log_dict["phase"] = 1  # Warmup
             elif t < config.rollout_end_iter:
