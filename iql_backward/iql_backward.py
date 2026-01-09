@@ -32,11 +32,11 @@ LOG_STD_MAX = 2.0
 @dataclass
 class TrainConfig:
     # wandb project name
-    project: str = "CORL"
+    project: str = "BackForth"
     # wandb group name
-    group: str = "IQL-D4RL"
+    group: str = "IQLBACK-D4RL"
     # wandb run name
-    name: str = "IQL"
+    name: str = "IQLBACK"
     # training dataset and evaluation environment
     env: str = "halfcheetah-medium-expert-v2"
     # discount factor
@@ -82,7 +82,7 @@ class TrainConfig:
     device: str = "cuda"
     # backward rollout parameters
     use_backward_rollouts: bool = False
-    rollout_start_iter: int = 50000  # n1: when to start generating rollouts
+    rollout_start_iter: int = 250000  # n1: when to start generating rollouts
     rollout_end_iter: int = 500000  # n2: when to stop generating rollouts
     epsilon_low: float = 0.04  # per-transition action perturbation min
     epsilon_high: float = 0.08  # per-transition action perturbation max
@@ -839,6 +839,14 @@ def train(config: TrainConfig):
             wandb.log(
                 {"d4rl_normalized_score": normalized_eval_score}, step=trainer.total_it
             )
+    save_dir = os.path.join("iql-results-back", config.env)
+    os.makedirs(save_dir, exist_ok=True)
+    model_name = f"iqlback_{config.env}_{config.seed}.pt"
+    torch.save(trainer.state_dict(), os.path.join(save_dir, model_name))
+    print(f"Model saved to {os.path.join(save_dir, model_name)}")
+    wandb.save(os.path.join(save_dir, model_name), base_path=os.getcwd())
+    print("Model saved to wandb")
+    
 
 
 if __name__ == "__main__":

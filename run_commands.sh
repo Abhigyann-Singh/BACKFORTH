@@ -1,30 +1,48 @@
 #!/bin/bash
-# This script runs IQL training for a set of environments and seeds.
 
-base_envs=("hopper" "walker2d")
-dataset_types=("random" "expert")
-seeds=(0 1 2 3 4)
-project_name="backforth"
-
-for env_base_name in "${base_envs[@]}"; do
-    for dataset_type in "${dataset_types[@]}"; do
-        env_name="${env_base_name}-${dataset_type}-v2"
-        group_name="IQL-${env_base_name}-${dataset_type}"
-        
+# --- Function for Hopper (GPUs 0 & 1) ---
+run_hopper() {
+    dataset_types=("random" "expert" "medium" "medium-expert")
+    seeds=(0 1 2 3 4)
+    gpu_pool=(0 1)
+    idx=0
+    for dtype in "${dataset_types[@]}"; do
         for seed in "${seeds[@]}"; do
-            run_name="${group_name}-seed${seed}"
+            current_gpu=${gpu_pool[$idx]}
+            echo "[GPU $current_gpu] Starting Hopper-$dtype Seed $seed"
+            CUDA_VISIBLE_DEVICES=$current_gpu python iql.py \
+                --project "backforth" --env "hopper-$dtype-v2" --seed "$seed" \
+                --group "IQL-hopper-$dtype" --name "IQL-hopper-$dtype-s$seed" &
             
-            echo "--- Starting training for ${env_name} with seed ${seed} ---"
-            echo "--- Group: ${group_name} ---"
-            
-            python iql.py \
-                --project "${project_name}" \
-                --group "${group_name}" \
-                --name "${run_name}" \
-                --env "${env_name}" \
-                --seed "${seed}" \
-            
-            echo "--- Finished training for ${env_name} with seed ${seed} ---\n"
+            idx=$(( (idx + 1) % 2 ))
+            if [ $idx -eq 0 ]; then wait; fi # Wait so we only run 2 at a time
         done
     done
-done
+}
+
+# --- Function for Walker2d (GPUs 3 & 4) ---
+run_walker() {
+    dataset_types=("random" "expert" "medium" "medium-expert")
+    seeds=(0 1 2 3 4)
+    gpu_pool=(3 4)
+    idx=0
+    for dtype in "${dataset_types[@]}"; do
+        for seed in "${seeds[@]}"; do
+            current_gpu=${gpu_pool[$idx]}
+            echo "[GPU $current_gpu] Starting Walker-$dtype Seed $seed"
+            CUDA_VISIBLE_DEVICES=$current_gpu python iql.py \
+                --project "backforth" --env "walker2d-$dtype-v2" --seed "$seed" \
+                --group "IQL-walker2d-$dtype" --name "IQL-walker2d-$dtype-s$seed" &
+            
+            idx=$(( (idx + 1) % 2 ))
+            if [ $idx -eq 0 ]; then wait; fi # Wait so we only run 2 at a time
+        done
+    done
+}
+
+# Launch both background loops
+run_hopper &
+run_walker &
+
+wait
+echo "--- All 40 runs complete across 4 GPUs! ---"

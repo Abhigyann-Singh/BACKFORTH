@@ -1,8 +1,8 @@
 #!/bin/bash
 # This script runs IQL training for a set of environments and seeds.
 
-base_envs=("hopper" "walker2d")
-dataset_types=("medium" "medium-expert")
+base_envs=("walker2d")
+dataset_types=("random" "expert" "medium" "medium-expert")
 seeds=(0 1 2 3 4)
 project_name="backforth"
 

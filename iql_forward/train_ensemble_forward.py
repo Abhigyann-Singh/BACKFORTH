@@ -6,7 +6,7 @@
 import os
 import random
 import uuid
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import List
 
 import gym
@@ -17,6 +17,7 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader, TensorDataset
+import wandb
 
 
 # =====================
@@ -38,6 +39,10 @@ class ModelTrainConfig:
     device: str = "cuda"
     save_dir: str = "./models"
 
+    group: str = "ForwardModels"
+    project: str = "backforth"
+    name: str = "forward_ensemble"
+
 
 # =====================
 # Utils
@@ -46,6 +51,16 @@ def set_seed(seed: int):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
+
+def wandb_init(config: dict) -> None:
+    wandb.init(
+        config=config,
+        project=config.get("project", "ForwardModels"),
+        group=config.get("group", "EnsembleTraining"),
+        name=config.get("name"),
+        id=str(uuid.uuid4()),
+    )
+    wandb.run.save()
 
 
 # =====================
@@ -85,10 +100,28 @@ def build_datasets(env_name):
     env = gym.make(env_name)
     dataset = d4rl.qlearning_dataset(env)
 
-    s = torch.tensor(dataset["observations"], dtype=torch.float32)
-    a = torch.tensor(dataset["actions"], dtype=torch.float32)
-    s_next = torch.tensor(dataset["next_observations"], dtype=torch.float32)
+    s_raw = torch.tensor(dataset["observations"], dtype=torch.float32)
+    a_raw = torch.tensor(dataset["actions"], dtype=torch.float32)
+    s_next_raw = torch.tensor(dataset["next_observations"], dtype=torch.float32)
     r = torch.tensor(dataset["rewards"], dtype=torch.float32).unsqueeze(-1)
+
+    s_mean, s_std = s_raw.mean(0), s_raw.std(0) + 1e-6
+    a_mean, a_std = a_raw.mean(0), a_raw.std(0) + 1e-6
+    r_mean, r_std = r.mean(0), r.std(0) + 1e-6
+
+    stats = {
+        "s_mean": s_mean,
+        "s_std": s_std,
+        "a_mean": a_mean,
+        "a_std": a_std,
+        "r_mean": r_mean,
+        "r_std": r_std,
+    }
+
+    s = (s_raw - s_mean) / s_std
+    a = (a_raw - a_mean) / a_std
+    s_next = (s_next_raw - s_mean) / s_std
+    r = (r - r_mean) / r_std
 
     # Next-state: (s, a) -> s'
     fwd_inputs = torch.cat([s, a], dim=1)
@@ -111,6 +144,7 @@ def build_datasets(env_name):
         TensorDataset(rew_inputs, rew_targets),
         state_dim,
         action_dim,
+        stats,
     )
 
 
@@ -126,30 +160,43 @@ def train_ensemble(
     name: str,
 ):
     criterion = nn.MSELoss()
+    # criterion_none = nn.MSELoss(reduction='none')
     ensemble.train()
 
     for epoch in range(epochs):
         total_loss = 0.0
+        model_losses = [0.0 for _ in range(len(ensemble.models))]
         for x, y in dataloader:
             x = x.to(device)
             y = y.to(device)
 
             preds = ensemble(x)
+
+            # masks = torch.bernoulli(torch.ones(len(ensemble.models), x.shape[0]) * 0.8).to(device)
+
             losses = []
 
             for i, pred in enumerate(preds):
                 loss = criterion(pred, y)
+                # loss_all = criterion_none(pred, y).mean(dim=1)
                 optimizers[i].zero_grad()
                 loss.backward()
                 optimizers[i].step()
                 losses.append(loss.item())
+                model_losses[i] += loss.item()
+                # model_losses[i] += (loss_all * masks[i]).sum().item() / masks[i].sum().item()
 
             total_loss += sum(losses) / len(losses)
 
-        print(
-            f"[{name}] Epoch {epoch+1}/{epochs} | "
-            f"Loss: {total_loss / len(dataloader):.6f}"
-        )
+
+        # Log metrics to wandb (IQL Style)
+        avg_loss = total_loss / len(dataloader)
+        log_dict = {f"{name}/avg_loss": avg_loss}
+        for i, m_loss in enumerate(model_losses):
+            log_dict[f"{name}/model_{i}_loss"] = m_loss / len(dataloader)
+        
+        wandb.log(log_dict, step=epoch)
+        print(f"[{name}] Epoch {epoch+1}/{epochs} | Loss: {avg_loss:.6f}")
 
 
 # =====================
@@ -158,7 +205,9 @@ def train_ensemble(
 @pyrallis.wrap()
 def train(config: ModelTrainConfig):
     base_save_path = os.path.join(config.save_dir, config.env)
-    os.makedirs(config.save_path, exist_ok=True)
+    os.makedirs(base_save_path, exist_ok=True)
+
+    wandb_init(asdict(config))
     set_seed(config.seed)
 
     print("---------------------------------------")
@@ -173,6 +222,7 @@ def train(config: ModelTrainConfig):
         rew_dataset,
         state_dim,
         action_dim,
+        stats,
     ) = build_datasets(config.env)
 
     fwd_loader = DataLoader(
@@ -184,6 +234,11 @@ def train(config: ModelTrainConfig):
     rew_loader = DataLoader(
         rew_dataset, batch_size=config.batch_size, shuffle=True
     )
+
+    stats_path = os.path.join(base_save_path, "stats.pth")
+    torch.save(stats, stats_path)
+    wandb.save(stats_path, base_path=config.save_dir)
+    print(f"Saved normalizing stats to {stats_path}")
 
     # ----- Models -----
     def make_ensemble(input_dim, output_dim):
@@ -223,6 +278,7 @@ def train(config: ModelTrainConfig):
     os.makedirs(next_state_dir, exist_ok=True)
     for i, model in enumerate(forward_ens.models):
         torch.save(model.state_dict(), f'{next_state_dir}/model_{i}.pth')
+        wandb.save(f'{next_state_dir}/model_{i}.pth', base_path=config.save_dir)
     print(f"Saved Next-State models to {next_state_dir}")
 
     train_ensemble(
@@ -238,6 +294,7 @@ def train(config: ModelTrainConfig):
     os.makedirs(inverse_dynamic_dir, exist_ok=True)
     for i, model in enumerate(inverse_ens.models):
         torch.save(model.state_dict(), f'{inverse_dynamic_dir}/model_{i}.pth')
+        wandb.save(f'{inverse_dynamic_dir}/model_{i}.pth', base_path=config.save_dir)
     print(f"Saved Inverse-Action models to {inverse_dynamic_dir}")
 
     train_ensemble(
@@ -253,6 +310,7 @@ def train(config: ModelTrainConfig):
     os.makedirs(reward_dir, exist_ok=True)
     for i, model in enumerate(reward_ens.models):
         torch.save(model.state_dict(), f'{reward_dir}/model_{i}.pth')
+        wandb.save(f'{reward_dir}/model_{i}.pth', base_path=config.save_dir)
     print(f"Saved Reward models to {reward_dir}")
 
 

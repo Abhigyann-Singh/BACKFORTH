@@ -32,7 +32,7 @@ LOG_STD_MAX = 2.0
 @dataclass
 class TrainConfig:
     # wandb project name
-    project: str = "CORL"
+    project: str = "BackForth"
     # wandb group name
     group: str = "IQL-D4RL"
     # wandb run name
@@ -663,6 +663,13 @@ def train(config: TrainConfig):
                 {"d4rl_normalized_score": normalized_eval_score}, step=trainer.total_it
             )
 
+    save_dir = os.path.join("iql-results", config.env)
+    os.makedirs(save_dir, exist_ok=True)
+    model_name = f"iql_{config.env}_{config.seed}.pt"
+    torch.save(trainer.state_dict(), os.path.join(save_dir, model_name))
+    print(f"Model saved to {os.path.join(save_dir, model_name)}")
+    wandb.save(os.path.join(save_dir, model_name), base_path=os.getcwd())
+    print("Model saved to wandb")
 
 if __name__ == "__main__":
     train()
